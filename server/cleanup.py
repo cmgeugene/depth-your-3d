@@ -30,7 +30,7 @@ DEFAULT_PROMPT = (
     "remove only fine global pixel noise, speckling, checkerboard texture and digital grain; "
     "no redesign, no new objects, no pose change"
 )
-DEFAULTS = {"denoise": 0.18, "steps": 20, "guidance": 3.5, "feather": 12, "count": 1}
+DEFAULTS = {"denoise": 0.18, "steps": 20, "guidance": 3.5, "feather": 12, "count": 1, "deband": True}
 LIMITS = {"denoise": (0.05, 0.5), "steps": (4, 50), "guidance": (1.0, 8.0), "feather": (0, 64), "count": (1, 4)}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}  # uploads treated as images
 COMFY_SHIFT = 1.15  # ComfyUI's fixed Flux schedule shift (mu)
@@ -113,6 +113,8 @@ def decode_mask(data_url: str, size: tuple[int, int]) -> Image.Image:
 
 def summary(media, p: dict) -> dict:
     outputs = [f"denoise {p['denoise']:.2f}", f"{p['steps']}스텝", "마스크" if p["masked"] else "전체"]
+    if p.get("deband", True):
+        outputs.append("밴딩 정리")
     if p["count"] > 1:
         outputs.append(f"{p['count']}장")
     return {
@@ -262,21 +264,25 @@ def _masks(mask: Image.Image | None, size: tuple[int, int], feather: int):
     return _dilate(mask, feather + 16), blend
 
 
-def _match_tone(out: Image.Image, src: Image.Image, region: Image.Image) -> tuple[Image.Image, list]:
+def _match_tone(out, src: Image.Image, region: Image.Image):
     """Undoes the haze of Flux's VAE round trip: blacks rise, whites drop and contrast/saturation fall a few
     percent (it happens with the VAE alone, in fp32 too). Fits a gain and offset per channel from the result
     to the source over the regenerated region and applies it. The fit uses blurred copies, so it follows the
-    tone shift and leaves the fine grain the cleanup removed where it is."""
+    tone shift and leaves the fine grain the cleanup removed where it is.
+
+    `out` is the decoded result as float32 0..255 (not rounded to 8 bits), and so is the return value: the
+    gain is applied before quantising, so it never stretches 1-level steps into 2-level ones."""
     import numpy as np
 
     blur = ImageFilter.GaussianBlur(3)
-    o = np.asarray(out.filter(blur), np.float32)
+    out8 = Image.fromarray(np.clip(out + 0.5, 0, 255).astype(np.uint8))  # the fit only needs 8-bit precision
+    o = np.asarray(out8.filter(blur), np.float32)
     s = np.asarray(src.filter(blur), np.float32)
     sel = np.asarray(region) > 127
     if sel.sum() < 1000:
         return out, []
     step = max(1, int(sel.sum() // 200_000))  # a sample is plenty for 2 numbers per channel
-    res = np.asarray(out, np.float32).copy()
+    res = out.copy()
     fits = []
     for c in range(3):
         x, y = o[..., c][sel][::step], s[..., c][sel][::step]
@@ -285,7 +291,105 @@ def _match_tone(out: Image.Image, src: Image.Image, region: Image.Image) -> tupl
         offset = float(np.clip(y.mean() - gain * x.mean(), -20, 20))
         res[..., c] = res[..., c] * gain + offset
         fits.append((round(gain, 3), round(offset, 1)))
-    return Image.fromarray(np.clip(res + 0.5, 0, 255).astype(np.uint8)), fits
+    return res, fits
+
+
+TILE_OVERLAP = 256  # px shared by neighbouring sampling tiles, blended with a smooth ramp
+
+
+def _spans(length: int, n: int) -> list[tuple[int, int]]:
+    """n evenly spaced (start, size) spans covering `length`, each a multiple of 16, overlapping by at least
+    TILE_OVERLAP. `length` is already a multiple of 16."""
+    if n == 1:
+        return [(0, length)]
+    size = min(length, -(-(length + (n - 1) * TILE_OVERLAP) // (16 * n)) * 16)
+    return [(round(k * (length - size) / (n - 1) / 16) * 16, size) for k in range(n)]
+
+
+def _tile_plan(W: int, H: int, max_mp: float) -> tuple[list, list]:
+    """Fewest tiles of at most `max_mp` megapixels (ties go to the squarest tile) -> (x spans, y spans)."""
+    best = None
+    for ny in range(1, 9):
+        for nx in range(1, 17):
+            xs, ys = _spans(W, nx), _spans(H, ny)
+            tw, th = xs[0][1], ys[0][1]
+            if tw * th <= max_mp * 1e6:
+                key = (nx * ny, max(tw / th, th / tw))
+                if best is None or key < best[0]:
+                    best = (key, xs, ys)
+                break
+    return best[1], best[2]
+
+
+def _ramp(spans: list, k: int):
+    """1-D blend weight of span k: rises over the overlap with the previous span, falls over the overlap with
+    the next. Neighbouring ramps are mirror images (smoothstep), so the weights sum to 1 everywhere."""
+    import numpy as np
+
+    s, n = spans[k]
+    x = np.arange(s, s + n, dtype=np.float32) + 0.5
+    w = np.ones(n, np.float32)
+    if k > 0:
+        a, b = s, spans[k - 1][0] + spans[k - 1][1]
+        w = np.minimum(w, np.clip((x - a) / (b - a), 0, 1))
+    if k < len(spans) - 1:
+        a, b = spans[k + 1][0], s + n
+        w = np.minimum(w, np.clip((b - x) / (b - a), 0, 1))
+    return w * w * (3 - 2 * w)
+
+
+def _box(a, r: int):
+    """(2r+1)-wide box blur over both image axes, edge padded."""
+    import numpy as np
+
+    for ax in (0, 1):
+        pad = [(0, 0)] * a.ndim
+        pad[ax] = (r + 1, r)
+        c = np.cumsum(np.pad(a, pad, mode="edge"), axis=ax, dtype=np.float64)
+        n = a.shape[ax]
+        a = ((c.take(range(2 * r + 1, n + 2 * r + 1), axis=ax) - c.take(range(n), axis=ax)) / (2 * r + 1)).astype(np.float32)
+    return a
+
+
+def _blur(a, sigma: float):
+    """Three box passes, close to a Gaussian of `sigma`."""
+    r = max(1, round(sigma * 0.85))
+    return _box(_box(_box(a, r), r), r)
+
+
+def _deband(out, sigma: float = 12.0, lo: float = 1.0, hi: float = 3.0):
+    """Smooths the bands Flux draws into soft gradients (walls, light falloff). Even at low denoise it reads
+    the faint 1-level steps of an 8-bit gradient as edges and redraws them as visible rings. Where the result
+    differs from its blur by only a few levels on average (no lines, no texture), it is replaced by the blur,
+    so the steps become ramps; anything with more local contrast than `hi` levels (line art, pinstripes,
+    hair, eyes) is left alone. Returns the float image and the share of pixels smoothed."""
+    import numpy as np
+
+    smooth = _blur(out, sigma)
+    d = out - smooth
+    energy = _blur(np.abs(d).max(axis=2, keepdims=True), sigma / 2)
+    w = np.clip((hi - energy) / (hi - lo), 0, 1)
+    w = w * w * (3 - 2 * w)
+    return out - w * d, float((w > 0.5).mean())
+
+
+def _composite_dither(out, src: Image.Image, blend: Image.Image | None, seed: int) -> Image.Image:
+    """Blends the float result onto the source and quantises it to 8 bits with triangular (TPDF) dither.
+    Plain rounding turns the smooth gradients Flux decodes (walls, skies, light falloff) into flat
+    plateaus with hard steps, i.e. banding; +-1 LSB of noise spreads each step into a fine mix instead.
+    Pixels the blend mask fully keeps get no dither, so they stay bit-identical to the source."""
+    import numpy as np
+
+    s = np.asarray(src, np.float32)
+    if blend is None:
+        m = np.ones(s.shape[:2] + (1,), np.float32)
+    else:
+        m = (np.asarray(blend, np.float32) / 255.0)[..., None]
+    res = s + m * (out - s)
+    rng = np.random.default_rng(seed)
+    noise = rng.random(res.shape, np.float32) - rng.random(res.shape, np.float32)
+    res += noise * (m > 0)
+    return Image.fromarray(np.clip(np.floor(res + 0.5), 0, 255).astype(np.uint8))
 
 
 class _VramWatch:
@@ -320,6 +424,7 @@ class _VramWatch:
 
 def run(job, media, progress) -> list[dict]:
     global _last_used
+    import numpy as np
     import torch
 
     p = job.params["cleanup"]
@@ -368,32 +473,59 @@ def run(job, media, progress) -> list[dict]:
             pipe.vae.enable_tiling() if tiled else pipe.vae.disable_tiling()
             embeds = {  # given embeddings are used as passed, so they must already be on the GPU
                 "prompt_embeds": pe.to("cuda", torch.bfloat16), "pooled_prompt_embeds": pooled.to("cuda", torch.bfloat16)}
+            # Flux samples at most CLEANUP_SAMPLE_MP at a time; bigger images go through in overlapping tiles.
+            xs, ys = _tile_plan(W, H, config.CLEANUP_SAMPLE_MP)
+            mask_arr = np.asarray(mask16)
+            tiles = [(kx, ky) for ky, (y, th) in enumerate(ys) for kx, (x, tw) in enumerate(xs)
+                     if mask_arr[y:y + th, x:x + tw].any()]
+            if len(xs) * len(ys) > 1:
+                log(f"샘플링 타일 {len(xs)}×{len(ys)} ({xs[0][1]}×{ys[0][1]}, 겹침 {TILE_OVERLAP}px 이상), "
+                    f"정리할 타일 {len(tiles)}개")
+            wx = [_ramp(xs, k) for k in range(len(xs))]
+            wy = [_ramp(ys, k) for k in range(len(ys))]
+            src_f = np.asarray(image16, np.float32)
             results = []
             t0 = time.time()
             for i in range(p["count"]):
                 seed = p["seed"] + i
+                acc = np.zeros((H, W, 3), np.float32)
+                wsum = np.zeros((H, W, 1), np.float32)
+                for ti, (kx, ky) in enumerate(tiles):
+                    (x, tw), (y, th) = xs[kx], ys[ky]
 
-                def on_step(_pipe, step, _t, kwargs, i=i):
-                    if job.cancel.is_set():
-                        raise Cancelled()
-                    frac = (i + (step + 1) / p["steps"]) / p["count"]
-                    progress(0.08 + 0.88 * min(frac, 1.0), f"정리 중 {i + 1}/{p['count']} · {min(step + 1, p['steps'])}/{p['steps']}스텝")
-                    return kwargs
+                    def on_step(_pipe, step, _t, kwargs, i=i, ti=ti):
+                        if job.cancel.is_set():
+                            raise Cancelled()
+                        frac = (i + (ti + (step + 1) / p["steps"]) / len(tiles)) / p["count"]
+                        where = f" · 타일 {ti + 1}/{len(tiles)}" if len(tiles) > 1 else ""
+                        progress(0.08 + 0.88 * min(frac, 1.0),
+                                 f"정리 중 {i + 1}/{p['count']}{where} · {min(step + 1, p['steps'])}/{p['steps']}스텝")
+                        return kwargs
 
-                out = pipe(
-                    **embeds, image=image16, mask_image=mask16, height=H, width=W, strength=p["denoise"],
-                    num_inference_steps=total_steps, guidance_scale=p["guidance"],
-                    generator=torch.Generator("cpu").manual_seed(seed), callback_on_step_end=on_step,
-                ).images[0].crop((0, 0, w, h))
+                    box = (x, y, x + tw, y + th)
+                    # output_type="np" keeps the decoded float image; quantising happens once, with dither, at the end.
+                    t = pipe(
+                        **embeds, image=image16.crop(box), mask_image=mask16.crop(box), height=th, width=tw,
+                        strength=p["denoise"], num_inference_steps=total_steps, guidance_scale=p["guidance"],
+                        generator=torch.Generator("cpu").manual_seed(seed + 7919 * ti), callback_on_step_end=on_step,
+                        output_type="np",
+                    ).images[0].astype("float32") * 255.0
+                    wt = (wy[ky][:, None] * wx[kx][None, :])[..., None]
+                    acc[y:y + th, x:x + tw] += t * wt
+                    wsum[y:y + th, x:x + tw] += wt
+                # Tiles skipped for an empty mask leave the source in place (the composite keeps it there anyway).
+                out = np.where(wsum > 0, acc / np.maximum(wsum, 1e-6), src_f)[:h, :w]
                 out, fits = _match_tone(out, rgb, latent_mask)
                 log(f"톤 보정 (채널별 gain, offset): {fits}")
-                if blend is not None:
-                    out = Image.composite(out, rgb, blend)
+                if p.get("deband", True):
+                    out, flat = _deband(out)
+                    log(f"평평한 면 밴딩 정리: 이미지의 {flat:.0%}")
+                out = _composite_dither(out, rgb, blend, seed)
                 if alpha is not None:
                     out.putalpha(alpha)
                 results.append((seed, out))
             _last_used = time.time()
-            log(f"{p['count']}장 완료 ({time.time() - t0:.1f}초, {W}×{H}{', VAE 타일링' if tiled else ''}, 실제 {p['steps']}스텝 / 전체 {total_steps}) · {watch.report()}")
+            log(f"{p['count']}장 완료 ({time.time() - t0:.1f}초, {W}×{H}{f', 샘플링 타일 {len(tiles)}개' if len(tiles) > 1 else ''}{', VAE 타일링' if tiled else ''}, 실제 {p['steps']}스텝 / 전체 {total_steps}) · {watch.report()}")
 
         progress(0.98, "저장 중")
         outputs = []

@@ -52,6 +52,10 @@ CLEANUP_MAX_MP = float(os.environ.get("DS_CLEANUP_MAX_MP", "12"))  # largest ima
 # most of a 24GB card, tiled it peaks near 2.6GB. Tiles differ from the whole-image pass by ~0.6/255 on
 # average (PSNR ~50dB), well under the VAE round trip's own loss. Offload mode always tiles.
 CLEANUP_TILE_MP = float(os.environ.get("DS_CLEANUP_TILE_MP", "4.2"))
+# Flux itself samples images above this size in overlapping tiles. It was trained up to about 2MP; a 6.3MP
+# image sampled in one pass came out with a visible 16px patch grid on flat areas (ceilings, walls), while
+# a 2MP crop of it with the same settings and seed stayed clean.
+CLEANUP_SAMPLE_MP = float(os.environ.get("DS_CLEANUP_SAMPLE_MP", "2.0"))
 # Auto-select on the cleanup page: SAM 3.1 in its own environment (it needs numpy<2), e.g. another
 # project's .venv. Empty paths turn the feature off. The worker exits after DS_SAM3_IDLE_SEC idle seconds.
 SAM3_PYTHON = os.environ.get("DS_SAM3_PYTHON", "")

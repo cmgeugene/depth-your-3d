@@ -260,6 +260,7 @@ class CleanupRequest(BaseModel):
     guidance: float = Field(cleanup.DEFAULTS["guidance"], ge=_CL["guidance"][0], le=_CL["guidance"][1])
     feather: int = Field(cleanup.DEFAULTS["feather"], ge=_CL["feather"][0], le=_CL["feather"][1])
     count: int = Field(cleanup.DEFAULTS["count"], ge=_CL["count"][0], le=_CL["count"][1])
+    deband: bool = cleanup.DEFAULTS["deband"]  # smooth the bands Flux draws into flat gradients
     seed: int | None = Field(None, ge=0, le=2**31 - 1)  # None: random
     prompt: str = Field(cleanup.DEFAULT_PROMPT, max_length=2000)
     mask: str | None = None  # PNG data URL, alpha = area to clean; None cleans the whole image

@@ -112,6 +112,7 @@ uv pip install --python .venv\Scripts\python.exe pytorch-lightning pyrender open
 | `DS_FLUX_IDLE_MIN` | `10` | 정리 작업이 없을 때 Flux를 VRAM에서 내리기까지의 시간(분). `0`이면 계속 올려 둠 |
 | `DS_CLEANUP_MAX_MP` | `12` | 얼룩 정리 최대 이미지 크기(메가픽셀, 가로×세로 픽셀 수) |
 | `DS_CLEANUP_TILE_MP` | `4.2` | 이보다 큰 이미지는 VAE를 1024px 타일로 나눠 처리함. 6.3MP 기준 VAE 피크 약 2.6GB, 통째로 처리한 결과와 차이 평균 0.6/255. VRAM 절약 모드에서는 항상 타일링 |
+| `DS_CLEANUP_SAMPLE_MP` | `2.0` | 이보다 큰 이미지는 Flux 샘플링 자체를 256px 이상 겹친 타일로 나눠 처리함. Flux 학습 크기(약 2MP)를 넘겨 한 번에 그리면 천장·벽 같은 평평한 면에 16px 격자가 생김 |
 | `DS_SAM3_PYTHON` / `DS_SAM3_CHECKPOINT` | (없음) | 자동 선택용 SAM 3.1 Python 실행 파일 / `sam3.1_multiplex.pt` 경로 |
 | `DS_SAM3_IDLE_SEC` | `120` | 자동 선택 요청이 없을 때 SAM 3.1 프로세스를 끝내기까지의 시간(초) |
 | `DS_CLAY_PYTHON` / `DS_CLAY_REPO` | (없음) | 클레이용 SAM 3D Body 환경의 Python 실행 파일 / 저장소 폴더 |

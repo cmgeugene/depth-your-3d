@@ -351,6 +351,7 @@ function sync() {
     b.setAttribute("aria-pressed", on);
   }
   if ($("#prompt").value !== opts.prompt) $("#prompt").value = opts.prompt;
+  $("#deband").checked = opts.deband !== false;
   store("ds-cleanup-opts", opts);
 
   $("#engineWarn").hidden = st.available;
@@ -473,7 +474,7 @@ async function start() {
     const partial = coverage > 0 && coverage < 0.9999;
     const body = {
       media_id: media.id, denoise: opts.denoise, steps: opts.steps, guidance: opts.guidance,
-      feather: opts.feather, count: opts.count, prompt: opts.prompt,
+      feather: opts.feather, count: opts.count, prompt: opts.prompt, deband: opts.deband !== false,
       seed: $("#seed").value === "" ? null : Math.max(0, Math.floor(+$("#seed").value)),
       mask: partial ? mask.toDataURL("image/png") : null,
     };
@@ -511,6 +512,7 @@ async function init() {
   });
   $("#prompt").addEventListener("input", (e) => { opts.prompt = e.target.value; store("ds-cleanup-opts", opts); });
   $("#promptReset").addEventListener("click", () => { opts.prompt = st.defaults.prompt; sync(); });
+  $("#deband").addEventListener("change", (e) => { opts.deband = e.target.checked; sync(); });
   $("#toolBrush").addEventListener("click", () => setTool("brush"));
   $("#toolEraser").addEventListener("click", () => setTool("eraser"));
   $("#brushSize").addEventListener("input", (e) => setBrush(+e.target.value));
